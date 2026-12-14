@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaceTrk – urmărire facială</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #111; color: #eee; }
+  header { padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button { font-size: 15px; padding: 9px 12px; border-radius: 8px; border: 1px solid #555;
+           background: #222; color: #eee; }
+  button:disabled { opacity: .4; }
+  #status { font-size: 13px; padding: 0 12px 6px; color: #aaa; min-height: 1.2em; }
+  #stage { position: relative; width: 100%; max-width: 640px; margin: 0 auto; }
+  #stage video, #stage canvas { width: 100%; display: block; transform: scaleX(-1); } /* previzualizare în oglindă */
+  #stage canvas { position: absolute; inset: 0; }
+  #info { font: 13px ui-monospace, monospace; padding: 8px 12px; white-space: pre; }
+</style>
+</head>
+<body>
+<header>
+  <button id="btnCam">1. Pornește camera</button>
+  <button id="btnBle" disabled>2. Conectează ESP32</button>
+  <button id="btnCsv" disabled>Descarcă CSV</button>
+</header>
+<div id="status">Se încarcă modelul de detecție…</div>
+<div id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="info"></div>
+
+<script type="module">
+import { FaceDetector, FilesetResolver } from
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// Trebuie să coincidă cu firmware-ul ESP32-C3
+const SERVICE_UUID = "6e400001-f00d-4c3a-9b6e-3c5a7d1e2f01";
+const CHAR_UUID    = "6e400002-f00d-4c3a-9b6e-3c5a7d1e2f01";
+const SEND_PERIOD_MS = 40;          // max. 25 pachete/s
+const MAX_LOG = 30000;              // ~20 min la 25 Hz
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+const setStatus = s => $("status").textContent = s;
+
+let detector = null, rxChar = null, writing = false;
+let lastVideoTime = -1, lastSend = 0, t0 = 0, fps = 0, lastFrameTs = 0;
+const log = [];
+
+// ---------- 1. Modelul de detecție (BlazeFace, rulează local în browser) ----------
+async function loadDetector() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = delegate => ({
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
+      delegate
+    },
+    runningMode: "VIDEO",
+    minDetectionConfidence: 0.5
+  });
+  try { detector = await FaceDetector.createFromOptions(vision, opts("GPU")); }
+  catch { detector = await FaceDetector.createFromOptions(vision, opts("CPU")); }
+}
+
+// ---------- 2. Camera frontală ----------
+$("btnCam").onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    $("btnCam").disabled = true;
+    $("btnBle").disabled = !navigator.bluetooth;
+    $("btnCsv").disabled = false;
+    setStatus(navigator.bluetooth
+      ? "Camera pornită. Conectează ESP32."
+      : "Camera pornită, dar browserul nu suportă Web Bluetooth (folosește Chrome pe Android sau Bluefy pe iOS).");
+    try { await navigator.wakeLock?.request("screen"); } catch {}   // ecranul să nu se stingă
+    t0 = performance.now();
+    requestAnimationFrame(loop);
+  } catch (e) { setStatus("Eroare cameră: " + e.message); }
+};
+
+// ---------- 3. Conexiunea BLE ----------
+$("btnBle").onclick = async () => {
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE_UUID] }]
+    });
+    device.addEventListener("gattserverdisconnected", () => {
+      rxChar = null; setStatus("ESP32 deconectat. Apasă din nou pe „Conectează”.");
+    });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    rxChar = await service.getCharacteristic(CHAR_UUID);
+    setStatus("Conectat la " + (device.name || "ESP32") + ".");
+  } catch (e) { setStatus("Eroare BLE: " + e.message); }
+};
+
+async function send(face, ex, ey) {
+  if (!rxChar || writing) return;          // nu suprapunem scrierile
+  const buf = new ArrayBuffer(5), dv = new DataView(buf);
+  dv.setUint8(0, face ? 1 : 0);
+  dv.setInt16(1, ex, true);
+  dv.setInt16(3, ey, true);
+  writing = true;
+  try { await rxChar.writeValueWithoutResponse(buf); }
+  catch (e) { /* pachet pierdut – următorul cadru trimite din nou */ }
+  writing = false;
+}
+
+// ---------- 4. Bucla principală ----------
+function loop(now) {
+  if (video.currentTime !== lastVideoTime && detector) {
+    lastVideoTime = video.currentTime;
+    const res = detector.detectForVideo(video, now);
+    const W = video.videoWidth, H = video.videoHeight;
+
+    // fața cea mai mare = cea mai apropiată
+    let best = null;
+    for (const d of res.detections) {
+      const b = d.boundingBox;
+      if (!best || b.width * b.height > best.width * best.height) best = b;
+    }
+
+    let ex = 0, ey = 0;
+    if (best) {
+      const cx = best.originX + best.width / 2, cy = best.originY + best.height / 2;
+      ex = Math.round(Math.max(-1, Math.min(1, (cx - W / 2) / (W / 2))) * 1000);
+      ey = Math.round(Math.max(-1, Math.min(1, (cy - H / 2) / (H / 2))) * 1000);
+    }
+
+    draw(best, W, H);
+    fps = 0.9 * fps + 0.1 * (1000 / Math.max(1, now - lastFrameTs));
+    lastFrameTs = now;
+
+    let sent = 0;
+    if (now - lastSend >= SEND_PERIOD_MS) {
+      lastSend = now; sent = rxChar ? 1 : 0;
+      send(!!best, ex, ey);
+    }
+    if (log.length < MAX_LOG) log.push([Math.round(now - t0), best ? 1 : 0, ex, ey, sent]);
+
+    $("info").textContent =
+      `față: ${best ? "DA" : "nu"}   ex=${String(ex).padStart(5)}   ey=${String(ey).padStart(5)}\n` +
+      `fps detecție: ${fps.toFixed(1)}   BLE: ${rxChar ? "conectat" : "—"}   eșantioane: ${log.length}`;
+  }
+  requestAnimationFrame(loop);
+}
+
+function draw(b, W, H) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = "#888"; ctx.lineWidth = 1;          // centrul cadrului
+  ctx.beginPath(); ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H);
+  ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+  if (!b) return;
+  ctx.strokeStyle = "#3ddc84"; ctx.lineWidth = 3;
+  ctx.strokeRect(b.originX, b.originY, b.width, b.height);
+  ctx.fillStyle = "#3ddc84";
+  ctx.beginPath();
+  ctx.arc(b.originX + b.width / 2, b.originY + b.height / 2, 5, 0, 2 * Math.PI);
+  ctx.fill();
+}
+
+// ---------- 5. Export date pentru documentație ----------
+$("btnCsv").onclick = () => {
+  const csv = "t_ms,fata,ex,ey,trimis\n" + log.map(r => r.join(",")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = "facetrk_log.csv";
+  a.click();
+};
+
+loadDetector()
+  .then(() => setStatus("Model încărcat. Pornește camera."))
+  .catch(e => setStatus("Nu s-a putut încărca modelul: " + e.message));
+</script>
+</body>
+</html>
